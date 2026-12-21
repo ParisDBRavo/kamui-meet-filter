@@ -1,0 +1,4 @@
+opencv-python>=5.1
+numpy
+pyvirtualcam
+uiautomation
