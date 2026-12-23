@@ -10,67 +10,47 @@ import kamui
 from kamui import Background, KamuiFilter, KamuiGesture, Vortex
 
 FPS = 30
-FOREHEAD, CHEST, SALUTE, ASIDE = (-40, -60), (-40, 60), (60, -50), (250, 0)
+EYES_AT = (320, 150)
+VISIBLE = 1, True, 0
 
 
-def person(hand, side=0, elbow=None):
-    '''Landmarks of a person with the nose at (320, 200) and a hand relative to it.
-
-    Coordinates are for the left arm (side 0), which is on the right of the image.
-    '''
-    flip = 1 if side == 0 else -1
+def person():
     landmarks = np.zeros((39, 5), np.float32)
-    landmarks[:, 3:] = 1
-
-    def put(index, x, y):
-        landmarks[index, :2] = 320 + flip * x, 200 + y
-
-    put(kamui.NOSE, 0, 0)
-    for index in kamui.EYES:
-        put(index, 0, -25)
-    for index in kamui.MOUTH:
-        put(index, 0, 25)
-    put(kamui.SHOULDERS[side], 100, 120)
-    put(kamui.SHOULDERS[1 - side], -100, 120)
-    put(kamui.ELBOWS[side], *(elbow or (hand[0] + 160, hand[1] + 40)))
-    put(kamui.WRISTS[side], *hand)
-    put(kamui.INDEX_FINGERS[side], *hand)
-    put(kamui.ELBOWS[1 - side], -130, 260)
-    put(kamui.WRISTS[1 - side], -130, 380)
-    put(kamui.INDEX_FINGERS[1 - side], -130, 400)
+    landmarks[kamui.EYES, :2] = EYES_AT
     return landmarks
 
 
+def covered(seconds, distance):
+    '''The face is hidden while something moves down over it, in face heights.'''
+    return seconds, False, distance / round(seconds * FPS)
+
+
 def play(gesture, *steps):
-    '''Feeds (landmarks, seconds) steps and returns how many times the gesture fired.'''
-    frames = [landmarks for landmarks, seconds in steps for _ in range(round(seconds * FPS))]
-    return sum(gesture.update(landmarks, i / FPS) for i, landmarks in enumerate(frames))
+    '''Feeds (seconds, face_visible, motion) steps, returns how many times it was recognised.'''
+    frames = [step[1:] for step in steps for _ in range(round(step[0] * FPS))]
+    return sum(gesture.update(*frame, i / FPS) for i, frame in enumerate(frames))
 
 
-@pytest.mark.parametrize('side', [0, 1])
-def test_gesture_fires_once(side):
-    steps = (person(FOREHEAD, side), 0.6), (person((-40, 0), side), 0.2), (person(CHEST, side), 1)
-    assert play(KamuiGesture(), *steps) == 1
+@pytest.mark.parametrize('seconds', [0.1, 0.4, 1.5])
+def test_sweep_is_recognised_once(seconds):
+    assert play(KamuiGesture(), VISIBLE, covered(seconds, 0.45), VISIBLE) == 1
 
 
-def test_gesture_survives_short_dropout():
-    lost = person(FOREHEAD)
-    lost[kamui.WRISTS, 3] = 0
-    steps = (person(FOREHEAD), 0.3), (lost, 0.1), (person(FOREHEAD), 0.2), (person(CHEST), 0.2)
-    assert play(KamuiGesture(), *steps) == 1
+def test_sweep_survives_a_short_glimpse_of_the_face():
+    glimpse = 0.07, True, 0
+    assert play(KamuiGesture(), VISIBLE, covered(0.2, 0.2), glimpse, covered(0.2, 0.2), VISIBLE) == 1
 
 
 @pytest.mark.parametrize('steps', [
-    [(person(FOREHEAD), 0.2), (person(CHEST), 1)],
-    [(person(FOREHEAD), 3)],
-    [(person(CHEST), 3)],
-    [(person(SALUTE), 1), (person(CHEST), 1)],
-    [(person(FOREHEAD, elbow=(0, 150)), 1), (person(CHEST), 1)],
-    [(person(FOREHEAD), 1), (person(ASIDE), 0.2), (person(CHEST), 1)],
-    [(person(FOREHEAD), 1), (person((-40, 0)), 2), (person(CHEST), 1)],
-    [(person(FOREHEAD, 0), 1), (person(CHEST, 1), 1)],
-], ids=['short hold', 'never swept', 'never raised', 'salute', 'facepalm', 'moved aside',
-        'too slow', 'other hand'])
+    [VISIBLE, (1, True, 0.1), VISIBLE],
+    [VISIBLE, covered(0.4, 0.1), VISIBLE],
+    [VISIBLE, covered(0.4, -0.45), VISIBLE],
+    [VISIBLE, covered(0.3, 0.45), covered(0.3, -0.45), VISIBLE],
+    [VISIBLE, covered(3, 0.45), VISIBLE],
+    [VISIBLE, covered(0.4, 0.45)],
+    [VISIBLE, covered(0.4, 0.2), VISIBLE, covered(0.4, 0.2), VISIBLE],
+], ids=['never hidden', 'small movement', 'upwards', 'down and back up', 'hidden too long',
+        'still hidden', 'two small movements'])
 def test_gesture_ignores(steps):
     assert play(KamuiGesture(), *steps) == 0
 
@@ -109,13 +89,28 @@ def test_vortex_starts_with_the_person_and_ends_without():
     assert changed[0] > changed[1] > changed[2] > 0
 
 
+class FakeTracker:
+    '''Covers the face with a sweep between the frames 10 and 20.'''
+
+    def __init__(self, mask):
+        self.mask = mask
+        self.frames = 0
+
+    def __call__(self, frame):
+        self.face_visible = not 10 <= self.frames < 20
+        self.motion = 0 if self.face_visible else 0.05
+        # The pose comes back three frames after the face.
+        pose_lost = self.mask is None or 10 <= self.frames < 23
+        self.frames += 1
+        return None if pose_lost else (person(), self.mask)
+
+
 def test_filter_removes_the_person_and_can_be_reset():
     frame, mask = scene(260)
-    poses = [person(FOREHEAD)] * 20 + [person(CHEST)] * 2
-    kamui_filter = KamuiFilter(lambda _: (poses.pop(0) if poses else person(CHEST), mask), duration=0.5)
+    kamui_filter = KamuiFilter(FakeTracker(mask), duration=0.5)
     results = [kamui_filter(frame, i / FPS) for i in range(45)]
-    assert np.array_equal(results[10][0], frame)
-    assert not results[21][1] and results[-1][1]
+    assert np.array_equal(results[22][0], frame)
+    assert not results[24][1] and results[-1][1]
     assert cv.norm(results[-1][0], scene()[0], cv.NORM_INF) < 40
     kamui_filter.reset()
     image, gone = kamui_filter(frame, 2)
@@ -124,5 +119,5 @@ def test_filter_removes_the_person_and_can_be_reset():
 
 def test_filter_passes_frames_without_a_person():
     frame, _ = scene()
-    image, gone = KamuiFilter(lambda _: None)(frame, 0)
+    image, gone = KamuiFilter(FakeTracker(None))(frame, 0)
     assert np.array_equal(image, frame) and not gone

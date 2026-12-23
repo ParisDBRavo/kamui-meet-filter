@@ -2,9 +2,10 @@
 
 Leave a call the way [Obito does](https://www.youtube.com/watch?v=Nd1S0WzY5A0):
 
-1. Raise a forearm across your forehead, with the hand past the middle of your face.
-2. Hold it there for about half a second.
-3. Sweep it down over your face.
+1. Raise an arm.
+2. Sweep the forearm down over your face in one move, so that it hides your face for a moment.
+
+Either arm works.
 
 You are twisted into a vortex, only your background remains, and the filter
 presses "Leave call" for you.
@@ -40,7 +41,7 @@ Then run it for real, and choose "OBS Virtual Camera" in the video settings of M
 | Option | Meaning |
 | --- | --- |
 | `--camera 1` | use another camera |
-| `--hold 0.8` | hold the arm for longer, if the filter triggers by accident |
+| `--sweep 0.4` | ask for a bigger sweep, if the filter triggers by accident (default 0.25) |
 | `--duration 3` | slow the effect down |
 | `--leave_label "..."` | name of the leave button, if Meet is not in English or Spanish |
 
@@ -48,15 +49,18 @@ In the preview window, `r` brings you back and `q` stops the filter.
 
 ## Good to know
 
-- Your shoulders have to be in the picture. Very tight framing confuses the pose model.
+- Your whole face has to be visible before the sweep, and your shoulders should be too.
+- Anything else that slides down over your face, such as a sweater, can trigger the filter.
+- Keep the camera still. The background gets blurry when the camera moves.
 - The Meet tab has to be the active tab of its window when you leave.
 - Move around a little after starting, so the filter can see what is behind you.
 - If you are the host, only you leave. The call is not ended for the others.
 
 ## How it works
 
-- `kamui.py` finds the pose, recognises the gesture and draws the effect. It needs only
-  OpenCV and NumPy, and runs on its own: `python kamui.py --input video.mp4`
+- `kamui.py` finds the face and the pose, recognises the gesture and draws the effect. It needs only
+  OpenCV and NumPy, and runs on its own: `python kamui.py --input video.mp4`.
+  That is also a way to try the gesture without a webcam: record it with a phone
 - `meet_filter.py` publishes the result as a virtual camera, and presses the leave button
   through Windows UI Automation.
 

@@ -3,8 +3,8 @@
 '''
 Leave the frame with a gesture.
 
-Raise a forearm across your forehead, hold it for a moment, then sweep it down
-over your face. You are twisted into a vortex and only the background remains.
+Raise an arm and sweep the forearm down over your face. You are twisted into a vortex
+and only the background remains.
 
 Keys:
     ESC, q - exit
@@ -20,15 +20,10 @@ import numpy as np
 
 # Indices of the MediaPipe Pose landmarks, see
 # https://github.com/opencv/opencv_zoo/tree/main/models/pose_estimation_mediapipe
-NOSE = 0
 EYES = (2, 5)
-MOUTH = (9, 10)
-SHOULDERS = (11, 12)
-ELBOWS = (13, 14)
-WRISTS = (15, 16)
-INDEX_FINGERS = (19, 20)
 BODY_CENTER, BODY_EDGE = 33, 34
 
+PREVIEW_SIZE = 960  # longest side of the picture, in pixels
 MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models')
 
 
@@ -43,28 +38,57 @@ class PoseTracker:
         self.output_names = self.pose_net.getUnconnectedOutLayersNames()
         self.min_confidence = min_confidence
         self.roi = None  # center x, center y, side
+        self.face = None  # x, y, width, height
+        self.missing_frames = 0
+        self.face_visible = False
+        self.optical_flow = cv.DISOpticalFlow.create(cv.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+        self.previous = None
+        self.motion = 0
 
     def __call__(self, frame):
-        '''Returns (landmarks, mask), or None if nobody is visible.'''
+        '''Returns (landmarks, mask), or None if the pose is lost.'''
+        scale = 320 / max(frame.shape[:2])
+        small = cv.resize(frame, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+        self.face_visible = self._find_face(small, scale)
+        self.motion = self._motion_over_face(small, scale)
         if self.roi is None:
-            self.roi = self._roi_from_face(frame)
-            if self.roi is None:
+            if not self.face_visible:
                 return None
+            # The hips are about 3.5 face heights below the face.
+            x, y, w, h = self.face
+            self.roi = x + w / 2, y + 4 * h, 12 * h
             # The first region is only a guess, so refine it before using it.
             if self._estimate(frame) is None:
                 return None
         return self._estimate(frame)
 
-    def _roi_from_face(self, frame):
-        scale = 320 / max(frame.shape[:2])
-        small = cv.resize(frame, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+    def _find_face(self, small, scale):
         self.face_detector.setInputSize((small.shape[1], small.shape[0]))
         faces = self.face_detector.detect(small)[1]
-        if faces is None:
-            return None
-        x, y, w, h = max(faces, key=lambda face: face[2] * face[3])[:4] / scale
-        # The hips are about 3.5 face heights below the face.
-        return x + w / 2, y + 4 * h, 12 * h
+        faces = [] if faces is None else faces[:, :4] / scale
+        if self.face is not None:
+            # Another face in the picture does not count while this one is hidden.
+            x, y, w, h = self.face
+            faces = [f for f in faces if abs(f[0] + f[2] / 2 - x - w / 2) < w and
+                     abs(f[1] + f[3] / 2 - y - h / 2) < h]
+        if len(faces) == 0:
+            self.missing_frames += 1
+            if self.missing_frames > 90:
+                self.face = None
+            return False
+        self.face = max(faces, key=lambda face: face[2] * face[3])
+        self.missing_frames = 0
+        return True
+
+    def _motion_over_face(self, small, scale):
+        '''How far the picture moved down where the face is or was, in face heights.'''
+        previous, self.previous = self.previous, cv.cvtColor(small, cv.COLOR_BGR2GRAY)
+        if self.face is None or previous is None or previous.shape != self.previous.shape:
+            return 0
+        x, y, w, h = np.int32(self.face * scale)
+        flow = self.optical_flow.calc(previous, self.previous, None)
+        flow = flow[max(y, 0):y + h, max(x, 0):x + w, 1]
+        return np.median(flow) / h if flow.size else 0
 
     def _estimate(self, frame):
         size = self.INPUT_SIZE
@@ -96,66 +120,35 @@ class PoseTracker:
 
 
 class KamuiGesture:
-    '''Detects a forearm held across the forehead and then swept down.'''
+    '''Detects something that sweeps down over the face and hides it for a moment.'''
 
-    RAISED, SWEPT, AWAY, BETWEEN = range(4)
-    DROPOUT = 0.15  # seconds of lost landmarks that do not interrupt the hold
+    # Times in seconds.
+    MIN_COVER, MAX_COVER = 0.05, 2.0
+    DROPOUT = 0.15  # a face that is visible for less than this is still being covered
 
-    def __init__(self, hold=0.4, sweep=1.5):
-        self.hold = hold
+    def __init__(self, sweep=0.25):
         self.sweep = sweep
         self.reset()
 
     def reset(self):
-        self.start = [-np.inf, -np.inf]
-        self.last = [-np.inf, -np.inf]
-        self.armed = [False, False]
+        self.covered_from = self.covered_to = -np.inf
+        self.moved = 0
 
-    def update(self, landmarks, now):
-        '''Returns True once, when the gesture is completed.'''
-        for side in range(2):
-            zone = self.classify(landmarks, side)
-            if zone == self.RAISED:
-                if now - self.last[side] > self.DROPOUT:
-                    self.start[side] = now
-                self.last[side] = now
-                if now - self.start[side] >= self.hold:
-                    self.armed[side] = True
-            elif zone == self.AWAY or now - self.last[side] > self.sweep:
-                self.armed[side] = False
-            elif zone == self.SWEPT and self.armed[side]:
-                self.reset()
-                return True
-        return False
-
-    @classmethod
-    def classify(cls, landmarks, side):
-        points = landmarks[:, :2]
-        if landmarks[WRISTS[side], 3] < 0.5:
-            return cls.BETWEEN
-
-        nose = points[NOSE]
-        eyes_y = points[EYES, 1].mean()
-        shoulders = points[SHOULDERS, :]
-        # Shoulders look narrow when the person is turned, the neck does not.
-        unit = max(np.linalg.norm(shoulders[0] - shoulders[1]),
-                   1.3 * (shoulders[:, 1].mean() - nose[1]))
-        hand = (points[WRISTS[side]] + points[INDEX_FINGERS[side]]) / 2
-        forearm = np.abs(points[WRISTS[side]] - points[ELBOWS[side]])
-
-        if abs(hand[0] - nose[0]) > unit:
-            return cls.AWAY
-        if forearm[1] > 1.2 * forearm[0]:  # steeper than about 50 degrees
-            return cls.BETWEEN
-
-        # A salute stays on its own side of the face, this gesture does not.
-        inwards = np.sign(shoulders[1 - side, 0] - shoulders[side, 0])
-        crossed = (hand[0] - nose[0]) * inwards > 0
-        if crossed and eyes_y - unit < hand[1] < eyes_y:
-            return cls.RAISED
-        if hand[1] > points[MOUTH, 1].mean():
-            return cls.SWEPT
-        return cls.BETWEEN
+    def update(self, face_visible, motion, now):
+        '''Returns True once, when the face is visible again after the sweep.'''
+        since_covered = now - self.covered_to
+        if not face_visible:
+            if since_covered > self.DROPOUT:
+                self.covered_from = now
+                self.moved = 0
+            self.covered_to = now
+            self.moved += motion
+            return False
+        completed = (self.moved >= self.sweep and since_covered <= self.DROPOUT and
+                     self.MIN_COVER <= self.covered_to - self.covered_from <= self.MAX_COVER)
+        if completed:
+            self.reset()
+        return completed
 
 
 class Background:
@@ -232,6 +225,7 @@ class KamuiFilter:
 
     def reset(self):
         self.gesture.reset()
+        self.recognised = -np.inf
         self.vortex = None
         self.started = None
 
@@ -239,11 +233,14 @@ class KamuiFilter:
         '''Returns (image, gone), where gone is True when the effect has ended.'''
         if self.vortex is None:
             pose = self.tracker(frame)
+            if self.gesture.update(self.tracker.face_visible, self.tracker.motion, now):
+                self.recognised = now
             if pose is None:
                 return frame, False
             landmarks, mask = pose
             self.background.update(frame, mask)
-            if not self.gesture.update(landmarks, now):
+            # The pose can come back a little later than the face.
+            if now - self.recognised > 0.5:
                 return frame, False
             eyes = landmarks[EYES, :2].mean(axis=0)
             self.vortex = Vortex(frame, mask, self.background.image(), eyes)
@@ -265,14 +262,14 @@ def add_filter_arguments(parser):
                         help='path to the YuNet model from opencv_zoo')
     parser.add_argument('--pose_model', default=os.path.join(MODELS, 'pose_estimation_mediapipe_2023mar.onnx'),
                         help='path to the MediaPipe Pose model from opencv_zoo')
-    parser.add_argument('--hold', type=float, default=0.4,
-                        help='seconds to hold the forearm across the forehead')
+    parser.add_argument('--sweep', type=float, default=0.25,
+                        help='how far the arm has to move down over the face, in face heights')
     parser.add_argument('--duration', type=float, default=1.8, help='length of the effect in seconds')
 
 
 def create_filter(args):
     tracker = PoseTracker(args.face_model, args.pose_model)
-    return KamuiFilter(tracker, KamuiGesture(args.hold), args.duration)
+    return KamuiFilter(tracker, KamuiGesture(args.sweep), args.duration)
 
 
 def main():
@@ -282,23 +279,37 @@ def main():
     add_filter_arguments(parser)
     args = parser.parse_args()
 
-    capture = cv.VideoCapture(int(args.input) if args.input.isdigit() else args.input)
+    is_camera = args.input.isdigit()
+    capture = cv.VideoCapture(int(args.input) if is_camera else args.input)
     if not capture.isOpened():
         raise SystemExit('Cannot open ' + args.input)
     kamui = create_filter(args)
+    recognised = False
+    started = time.monotonic()
 
     while True:
         ok, frame = capture.read()
         if not ok:
             break
-        image, _ = kamui(frame, time.monotonic())
+        scale = PREVIEW_SIZE / max(frame.shape[:2])
+        if scale < 1:
+            frame = cv.resize(frame, None, fx=scale, fy=scale, interpolation=cv.INTER_AREA)
+        # A video has its own clock, which does not depend on how fast it is processed.
+        now = time.monotonic() - started if is_camera else capture.get(cv.CAP_PROP_POS_MSEC) / 1000
+        image, _ = kamui(frame, now)
+        if kamui.vortex and not recognised:
+            print('Gesture recognised at {:.1f} s'.format(now))
+        recognised = kamui.vortex is not None
         cv.imshow('kamui', image)
-        key = cv.waitKey(1) & 0xFF
+        ahead = now - (time.monotonic() - started)
+        key = cv.waitKey(max(1, round(1000 * ahead))) & 0xFF
         if key in (27, ord('q')):
             break
         if key == ord('r'):
             kamui.reset()
 
+    if not is_camera and not recognised:
+        print('The gesture was not recognised')
     capture.release()
     cv.destroyAllWindows()
 
